@@ -17,41 +17,45 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioManager
 import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.ImageView
-import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.Executors
+import kotlin.math.hypot
 
 /**
- * Servicio en primer plano: dibuja el botón flotante y hace dos cosas.
- *  1) Botón "文A": captura la pantalla, lee el texto y lo reemplaza por su traducción al español.
- *  2) Botón del micrófono: escucha y muestra subtítulos en español.
+ * Servicio en primer plano con UNA burbuja pequeña:
+ *  - Un toque: enciende o apaga el doblaje (audio interno traducido con voz en español).
+ *  - Mantener pulsada: traduce la pantalla una vez.
+ * También hay botones en la notificación: "Traducir pantalla" y "Detener".
  */
 class OverlayService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.tuyo.traductor.STOP"
+        const val ACTION_SCREEN = "com.tuyo.traductor.SCREEN"
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         private const val CHANNEL = "traductor"
+
+        // Cuánto queda el volumen del video mientras el doblaje está activo (0.2 = 20%).
+        private const val DUCK = 0.2f
+
+        // Segundos que se queda visible la traducción de pantalla.
+        private const val RESULT_SECONDS = 8L
 
         @Volatile
         var running = false
@@ -61,7 +65,6 @@ class OverlayService : Service() {
     private val capThread = HandlerThread("captura").apply { start() }
     private val capHandler = Handler(capThread.looper)
     private val work = Executors.newSingleThreadExecutor()
-    private val speechWork = Executors.newSingleThreadExecutor()
     private lateinit var wm: WindowManager
 
     // Captura de pantalla
@@ -76,26 +79,15 @@ class OverlayService : Service() {
     private var started = false
     private var busy = false
 
-    // Botón flotante
-    private var bubble: View? = null
+    // Burbuja
+    private var bubble: TextView? = null
     private lateinit var bubbleLp: WindowManager.LayoutParams
-    private var btnMic: ImageView? = null
     private var resultView: ResultView? = null
+    private val hideResult = Runnable { dismissResult() }
 
-    // Voz
-    private val langs = listOf(
-        "en-US" to "Inglés", "fr-FR" to "Francés", "de-DE" to "Alemán", "pt-BR" to "Portugués",
-        "it-IT" to "Italiano", "ja-JP" to "Japonés", "ko-KR" to "Coreano", "zh-CN" to "Chino"
-    )
-    private var langIndex = 0
-    private var listening = false
-    private var preferOffline = true
-    private var recognizer: SpeechRecognizer? = null
-    private var seq = 0
-    private var subtitle: View? = null
-    private var chip: TextView? = null
-    private var origTv: TextView? = null
-    private var transTv: TextView? = null
+    // Doblaje
+    private var dubber: Dubber? = null
+    private var dubbing = false
 
     private val imageListener = ImageReader.OnImageAvailableListener { r ->
         val img = try {
@@ -120,9 +112,15 @@ class OverlayService : Service() {
 
     @Suppress("DEPRECATION")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_SCREEN -> {
+                if (started) onTranslateTap()
+                return START_NOT_STICKY
+            }
         }
         startForegroundNow()
         val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
@@ -141,6 +139,7 @@ class OverlayService : Service() {
             try {
                 setupProjection(code, data)
                 buildBubble()
+                startDubbing()
             } catch (e: Exception) {
                 toast("No pude iniciar la captura: ${e.message}")
                 stopSelf()
@@ -157,16 +156,26 @@ class OverlayService : Service() {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
+        val screen = PendingIntent.getService(
+            this, 2, Intent(this, OverlayService::class.java).setAction(ACTION_SCREEN),
+            PendingIntent.FLAG_IMMUTABLE
+        )
         val stop = PendingIntent.getService(
             this, 1, Intent(this, OverlayService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE
         )
         val n = Notification.Builder(this, CHANNEL)
             .setContentTitle("Traductor activo")
-            .setContentText("Toca para abrir. El botón flotante está en pantalla.")
+            .setContentText("Burbuja: un toque enciende o apaga el doblaje.")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
             .setContentIntent(open)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_view),
+                    "Traducir pantalla", screen
+                ).build()
+            )
             .addAction(
                 Notification.Action.Builder(
                     Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
@@ -250,8 +259,7 @@ class OverlayService : Service() {
             setupReader(curW, curH)
         }
 
-        bubble?.visibility = View.INVISIBLE
-        subtitle?.visibility = View.INVISIBLE
+        main.post { bubble?.visibility = View.INVISIBLE }
         synchronized(lock) {
             latest?.close()
             latest = null
@@ -269,17 +277,14 @@ class OverlayService : Service() {
             } catch (e: Exception) {
                 bmp = null
             }
-            main.post {
-                bubble?.visibility = View.VISIBLE
-                subtitle?.visibility = View.VISIBLE
-            }
+            main.post { bubble?.visibility = View.VISIBLE }
             if (bmp == null) {
                 toast("No pude capturar la pantalla. Intenta otra vez.")
                 busy = false
                 return@execute
             }
             val shot: Bitmap = bmp
-            toast("Traduciendo…")
+            toast("Traduciendo pantalla…")
             try {
                 val items = Engine.translateScreen(shot)
                 main.post { showResult(shot, items) }
@@ -296,14 +301,16 @@ class OverlayService : Service() {
         dismissResult()
         if (items.isEmpty()) {
             bmp.recycle()
-            toast("No encontré texto para traducir. Puede que ya esté en español o que el idioma no se pudo detectar.")
+            toast("No encontré texto para traducir.")
             return
         }
         val v = ResultView(this, bmp, items) { dismissResult() }
+        // No intercepta toques: puedes seguir usando la app debajo. Se quita sola.
         val lp = WindowManager.LayoutParams(
             curW, curH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
@@ -315,6 +322,8 @@ class OverlayService : Service() {
             wm.addView(v, lp)
             resultView = v
             bringBubbleToFront()
+            main.removeCallbacks(hideResult)
+            main.postDelayed(hideResult, RESULT_SECONDS * 1000)
         } catch (e: Exception) {
             v.release()
             toast("No pude mostrar la traducción: ${e.message}")
@@ -322,6 +331,7 @@ class OverlayService : Service() {
     }
 
     private fun dismissResult() {
+        main.removeCallbacks(hideResult)
         resultView?.let {
             try {
                 wm.removeView(it)
@@ -340,16 +350,9 @@ class OverlayService : Service() {
             } catch (e: Exception) {
             }
         }
-        subtitle?.let {
-            try {
-                wm.removeView(it)
-                wm.addView(it, subtitleLp())
-            } catch (e: Exception) {
-            }
-        }
     }
 
-    // ---------------------------------------------------------------- botón flotante
+    // ---------------------------------------------------------------- burbuja
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -359,300 +362,158 @@ class OverlayService : Service() {
             cornerRadius = radius.toFloat()
         }
 
-    private fun circleButton(): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(dp(46), dp(46)).apply { topMargin = dp(6) }
+    private fun updateBubble() {
+        bubble?.background = round(if (dubbing) 0xDD1E9E5A.toInt() else 0xDD555B66.toInt(), dp(21))
+    }
 
     private fun buildBubble() {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = round(0xDD101820.toInt(), dp(28))
-            setPadding(dp(6), dp(2), dp(6), dp(8))
-        }
-
-        val grip = TextView(this).apply {
-            text = "⋯"
-            setTextColor(0xFFAAAAAA.toInt())
-            textSize = 20f
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(26))
-        }
-
-        val btnTr = TextView(this).apply {
+        val v = TextView(this).apply {
             text = "文A"
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = 13f
             gravity = Gravity.CENTER
-            background = round(0xFF2F55D4.toInt(), dp(23))
-            layoutParams = circleButton()
-            setOnClickListener { onTranslateTap() }
         }
-
-        val mic = ImageView(this).apply {
-            setImageResource(R.drawable.ic_mic)
-            setPadding(dp(11), dp(11), dp(11), dp(11))
-            background = round(0xFF2F55D4.toInt(), dp(23))
-            layoutParams = circleButton()
-            setOnClickListener { toggleMic() }
-        }
-        btnMic = mic
-
-        val close = TextView(this).apply {
-            text = "✕"
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            gravity = Gravity.CENTER
-            background = round(0xFF555B66.toInt(), dp(23))
-            layoutParams = circleButton()
-            setOnClickListener { stopSelf() }
-        }
-
-        col.addView(grip)
-        col.addView(btnTr)
-        col.addView(mic)
-        col.addView(close)
+        bubble = v
 
         bubbleLp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            dp(42), dp(42),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(8)
-            y = dp(220)
+            x = dp(6)
+            y = dp(260)
         }
 
-        var sx = 0f
-        var sy = 0f
-        var ox = 0
-        var oy = 0
-        grip.setOnTouchListener { _, e ->
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+        var longFired = false
+        val longPress = Runnable {
+            if (!moved) {
+                longFired = true
+                onTranslateTap()
+            }
+        }
+        v.setOnTouchListener { _, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    sx = e.rawX
-                    sy = e.rawY
-                    ox = bubbleLp.x
-                    oy = bubbleLp.y
+                    downX = e.rawX
+                    downY = e.rawY
+                    startX = bubbleLp.x
+                    startY = bubbleLp.y
+                    moved = false
+                    longFired = false
+                    main.postDelayed(longPress, 650)
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    bubbleLp.x = ox + (e.rawX - sx).toInt()
-                    bubbleLp.y = oy + (e.rawY - sy).toInt()
-                    try {
-                        wm.updateViewLayout(col, bubbleLp)
-                    } catch (ex: Exception) {
+                    val dx = e.rawX - downX
+                    val dy = e.rawY - downY
+                    if (!moved && hypot(dx, dy) > dp(8)) {
+                        moved = true
+                        main.removeCallbacks(longPress)
+                    }
+                    if (moved) {
+                        bubbleLp.x = startX + dx.toInt()
+                        bubbleLp.y = startY + dy.toInt()
+                        try {
+                            wm.updateViewLayout(v, bubbleLp)
+                        } catch (ex: Exception) {
+                        }
                     }
                 }
+                MotionEvent.ACTION_UP -> {
+                    main.removeCallbacks(longPress)
+                    if (!moved && !longFired) toggleDubbing()
+                }
+                MotionEvent.ACTION_CANCEL -> main.removeCallbacks(longPress)
             }
             true
         }
 
-        wm.addView(col, bubbleLp)
-        bubble = col
+        wm.addView(v, bubbleLp)
+        updateBubble()
     }
 
-    private fun updateMicButton() {
-        btnMic?.background = round(if (listening) 0xFFD32F2F.toInt() else 0xFF2F55D4.toInt(), dp(23))
+    // ---------------------------------------------------------------- doblaje
+
+    private fun toggleDubbing() {
+        if (dubbing) stopDubbing() else startDubbing()
     }
 
-    // ---------------------------------------------------------------- micrófono y subtítulos
-
-    private fun subtitleLp(): WindowManager.LayoutParams =
-        WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.BOTTOM
-            y = dp(110)
-            horizontalMargin = 0.03f
-        }
-
-    private fun chipText(): String = "Escuchando en: ${langs[langIndex].second}  ▾ (toca para cambiar)"
-
-    private fun showSubtitle() {
-        if (subtitle != null) return
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = round(0xE6000000.toInt(), dp(14))
-            setPadding(dp(14), dp(10), dp(14), dp(12))
-        }
-        chip = TextView(this).apply {
-            text = chipText()
-            setTextColor(0xFF8FB4FF.toInt())
-            textSize = 13f
-            setPadding(0, 0, 0, dp(6))
-            setOnClickListener { nextLang() }
-        }
-        origTv = TextView(this).apply {
-            text = "Escuchando…"
-            setTextColor(0xFFBBBBBB.toInt())
-            textSize = 13f
-        }
-        transTv = TextView(this).apply {
-            text = ""
-            setTextColor(Color.WHITE)
-            textSize = 20f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        }
-        box.addView(chip)
-        box.addView(origTv)
-        box.addView(transTv)
-        wm.addView(box, subtitleLp())
-        subtitle = box
-    }
-
-    private fun hideSubtitle() {
-        subtitle?.let {
-            try {
-                wm.removeView(it)
-            } catch (e: Exception) {
-            }
-        }
-        subtitle = null
-        chip = null
-        origTv = null
-        transTv = null
-    }
-
-    private fun toggleMic() {
-        if (listening) stopListening() else startListening()
-    }
-
-    private fun buildIntent(): Intent =
-        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, langs[langIndex].first)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
-        }
-
-    private val restartRunnable = Runnable {
-        if (listening) {
-            try {
-                recognizer?.cancel()
-                recognizer?.startListening(buildIntent())
-            } catch (e: Exception) {
-            }
-        }
-    }
-
-    private fun scheduleRestart(ms: Long) {
-        main.removeCallbacks(restartRunnable)
-        main.postDelayed(restartRunnable, ms)
-    }
-
-    private val clearRunnable = Runnable {
-        origTv?.text = "Escuchando…"
-        transTv?.text = ""
-    }
-
-    private fun startListening() {
+    private fun startDubbing() {
+        if (dubbing) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            toast("Falta el permiso de micrófono. Dalo desde la app y vuelve a activar el traductor.")
+            toast("Falta el permiso de micrófono (paso 2). Lo necesita Android para capturar el audio interno.")
             return
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            toast("Este teléfono no tiene reconocimiento de voz disponible.")
+        if (VoskModel.dir(this) == null) {
+            toast("Falta la voz en inglés. Descárgala en la app (botón 3).")
             return
         }
-        listening = true
-        updateMicButton()
-        showSubtitle()
-        recognizer = SpeechRecognizer.createSpeechRecognizer(this).also {
-            it.setRecognitionListener(listener)
-        }
-        scheduleRestart(50)
-    }
-
-    private fun stopListening() {
-        listening = false
-        main.removeCallbacks(restartRunnable)
-        main.removeCallbacks(clearRunnable)
-        try {
-            recognizer?.cancel()
-            recognizer?.destroy()
-        } catch (e: Exception) {
-        }
-        recognizer = null
-        hideSubtitle()
-        updateMicButton()
-    }
-
-    private fun nextLang() {
-        langIndex = (langIndex + 1) % langs.size
-        chip?.text = chipText()
-        origTv?.text = "Escuchando…"
-        transTv?.text = ""
-        if (listening) scheduleRestart(200)
-    }
-
-    private fun handleText(b: Bundle?, isFinal: Boolean) {
-        val t = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: return
-        if (t.isEmpty()) return
-        origTv?.text = t
-        val my = ++seq
-        val tag = langs[langIndex].first.substringBefore('-')
-        speechWork.execute {
-            val tr = try {
-                Engine.translate(t, tag)
-            } catch (e: Exception) {
-                null
-            }
-            main.post {
-                if (my == seq && listening) {
-                    transTv?.text = tr ?: "No pude traducir. ¿Descargaste el idioma en la app?"
-                    main.removeCallbacks(clearRunnable)
-                    main.postDelayed(clearRunnable, 12000)
-                }
-            }
-        }
-    }
-
-    private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
-        override fun onBeginningOfSpeech() {}
-        override fun onRmsChanged(rmsdB: Float) {}
-        override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {}
-        override fun onEvent(eventType: Int, params: Bundle?) {}
-
-        override fun onPartialResults(partialResults: Bundle?) {
-            handleText(partialResults, false)
-        }
-
-        override fun onResults(results: Bundle?) {
-            handleText(results, true)
-            if (listening) scheduleRestart(150)
-        }
-
-        override fun onError(error: Int) {
-            if (!listening) return
-            when (error) {
-                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-                SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
-                    if (preferOffline) {
-                        preferOffline = false
-                        toast("No hay modelo de voz sin conexión para este idioma. Uso el reconocimiento en línea de Google.")
-                        scheduleRestart(500)
-                    } else {
-                        toast("Ese idioma no está disponible para voz en este teléfono.")
-                        stopListening()
+        val p = projection ?: return
+        val d = Dubber(
+            this, p,
+            { msg -> toast(msg) },
+            {
+                main.post {
+                    if (dubbing) {
+                        dubbing = false
+                        restoreVolume()
+                        updateBubble()
                     }
                 }
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                    toast("Falta el permiso de micrófono.")
-                    stopListening()
-                }
-                SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> scheduleRestart(150)
-                else -> scheduleRestart(900)
             }
+        )
+        dubber = d
+        dubbing = true
+        duck()
+        updateBubble()
+        d.start()
+    }
+
+    private fun stopDubbing() {
+        dubbing = false
+        dubber?.stop()
+        dubber = null
+        restoreVolume()
+        updateBubble()
+    }
+
+    /** Baja el volumen del video y sube el canal de alarma, por donde suena la voz en español. */
+    private fun duck() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val p = getSharedPreferences("duck", Context.MODE_PRIVATE)
+            if (!p.contains("music")) {
+                p.edit()
+                    .putInt("music", am.getStreamVolume(AudioManager.STREAM_MUSIC))
+                    .putInt("alarm", am.getStreamVolume(AudioManager.STREAM_ALARM))
+                    .apply()
+            }
+            val origM = p.getInt("music", am.getStreamVolume(AudioManager.STREAM_MUSIC))
+            val origA = p.getInt("alarm", am.getStreamVolume(AudioManager.STREAM_ALARM))
+            val low = if (origM <= 1) origM else maxOf(1, Math.round(origM * DUCK))
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, low, 0)
+            val wantA = maxOf(origA, Math.round(am.getStreamMaxVolume(AudioManager.STREAM_ALARM) * 0.7f))
+            am.setStreamVolume(AudioManager.STREAM_ALARM, wantA, 0)
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun restoreVolume() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val p = getSharedPreferences("duck", Context.MODE_PRIVATE)
+            if (p.contains("music")) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, p.getInt("music", 5), 0)
+                am.setStreamVolume(AudioManager.STREAM_ALARM, p.getInt("alarm", 5), 0)
+                p.edit().clear().apply()
+            }
+        } catch (e: Exception) {
         }
     }
 
@@ -664,7 +525,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         running = false
-        stopListening()
+        stopDubbing()
         dismissResult()
         bubble?.let {
             try {
@@ -684,7 +545,6 @@ class OverlayService : Service() {
         } catch (e: Exception) {
         }
         work.shutdownNow()
-        speechWork.shutdownNow()
         capThread.quitSafely()
         super.onDestroy()
     }
