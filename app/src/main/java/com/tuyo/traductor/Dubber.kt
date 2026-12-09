@@ -2,10 +2,15 @@ package com.tuyo.traductor
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.PlaybackParams
 import android.media.projection.MediaProjection
+import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
@@ -15,13 +20,24 @@ import org.vosk.LibVosk
 import org.vosk.LogLevel
 import org.vosk.Model
 import org.vosk.Recognizer
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /**
  * Doblaje: captura el audio interno del teléfono (sin usar el micrófono, así no pausa el video),
- * lo transcribe en inglés, lo traduce al español y lo lee con voz del teléfono.
+ * lo transcribe en inglés, lo traduce al español y lo reproduce con voz del teléfono.
+ *
+ * La voz se sintetiza a un archivo y se reproduce con un AudioTrack propio. Así:
+ *  - sale por los audífonos (cable o Bluetooth) si están conectados,
+ *  - se puede cortar al instante al apagar,
+ *  - se acelera según el retraso acumulado, sin tirar frases.
  */
 class Dubber(
     private val ctx: Context,
@@ -29,23 +45,41 @@ class Dubber(
     private val say: (String) -> Unit,
     private val onEnded: () -> Unit
 ) {
+    private class Clip(val pcm: ShortArray, val rate: Int, val channels: Int, val flushAt: Long)
+    private class Job(val flushAt: Long, val file: File)
+
     companion object {
-        // Menos palabras = menos retraso, pero frases más cortadas y peor traducción.
-        private const val MAX_WORDS = 9
-        private const val MIN_WORDS = 4
-        private const val MAX_WAIT_MS = 1800L
         private const val RATE = 16000
+
+        // Si una frase lleva más de esto esperando y hay otras nuevas, se salta.
+        private const val MAX_LAG_MS = 6000L
+
+        // Preajustes: 0 rápido, 1 equilibrado, 2 preciso.
+        private val MIN_WORDS = intArrayOf(4, 6, 8)
+        private val MAX_WORDS = intArrayOf(10, 14, 18)
+        private val WAIT_MS = longArrayOf(1800L, 2600L, 3600L)
     }
+
+    private val minWords = MIN_WORDS[Config.latency(ctx)]
+    private val maxWords = MAX_WORDS[Config.latency(ctx)]
+    private val waitMs = WAIT_MS[Config.latency(ctx)]
 
     @Volatile
     private var running = false
-    private var thread: Thread? = null
+    private var capThread: Thread? = null
+    private var playThread: Thread? = null
     private var tts: TextToSpeech? = null
 
     @Volatile
     private var ttsReady = false
-    private val pending = AtomicInteger(0)
+
+    @Volatile
+    private var track: AudioTrack? = null
+    private val queue = LinkedBlockingQueue<Clip>()
+    private val jobs = ConcurrentHashMap<String, Job>()
+    private val seq = AtomicInteger(0)
     private val translator = Executors.newSingleThreadExecutor()
+    private val tmpDir = File(ctx.cacheDir, "voz").apply { mkdirs() }
 
     // Estado de la frase que se está escuchando
     private var emitted = 0
@@ -56,12 +90,25 @@ class Dubber(
         if (running) return
         running = true
         initTts()
-        thread = Thread({ loop() }, "doblaje").also { it.start() }
+        capThread = Thread({ captureLoop() }, "doblaje-captura").also { it.start() }
+        playThread = Thread({ playLoop() }, "doblaje-voz").also { it.start() }
     }
 
+    /** Corta todo al instante. */
     fun stop() {
         running = false
-        thread?.interrupt()
+        queue.clear()
+        jobs.clear()
+        try {
+            track?.let {
+                it.pause()
+                it.flush()
+                it.release()
+            }
+        } catch (e: Exception) {
+        }
+        capThread?.interrupt()
+        playThread?.interrupt()
         translator.shutdownNow()
         try {
             tts?.stop()
@@ -69,7 +116,13 @@ class Dubber(
         } catch (e: Exception) {
         }
         tts = null
+        try {
+            tmpDir.listFiles()?.forEach { it.delete() }
+        } catch (e: Exception) {
+        }
     }
+
+    // ---------------------------------------------------------------- voz
 
     private fun initTts() {
         var engine: TextToSpeech? = null
@@ -82,16 +135,17 @@ class Dubber(
             } else {
                 e.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
+
                     override fun onDone(utteranceId: String?) {
-                        pending.updateAndGet { maxOf(0, it - 1) }
+                        if (utteranceId != null) finish(utteranceId)
                     }
 
                     override fun onError(utteranceId: String?) {
-                        pending.updateAndGet { maxOf(0, it - 1) }
+                        if (utteranceId != null) jobs.remove(utteranceId)?.file?.delete()
                     }
 
                     override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                        pending.updateAndGet { maxOf(0, it - 1) }
+                        if (utteranceId != null) jobs.remove(utteranceId)?.file?.delete()
                     }
                 })
                 ttsReady = true
@@ -100,10 +154,162 @@ class Dubber(
         tts = engine
     }
 
-    private fun loop() {
+    private fun synth(text: String, flushAt: Long) {
+        val engine = tts ?: return
+        if (!ttsReady || !running) return
+        val id = "u" + seq.incrementAndGet()
+        val f = File(tmpDir, "$id.wav")
+        jobs[id] = Job(flushAt, f)
+        engine.setSpeechRate(1.1f)
+        val r = engine.synthesizeToFile(text, Bundle(), f, id)
+        if (r != TextToSpeech.SUCCESS) jobs.remove(id)
+    }
+
+    private fun finish(id: String) {
+        val job = jobs.remove(id) ?: return
+        val clip = readWav(job.file, job.flushAt)
+        job.file.delete()
+        if (clip != null && running) queue.offer(clip)
+    }
+
+    private fun readWav(f: File, flushAt: Long): Clip? {
+        return try {
+            val b = f.readBytes()
+            if (b.size < 44) return null
+            val bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
+            var pos = 12
+            var rate = 22050
+            var ch = 1
+            var bits = 16
+            var dataStart = -1
+            var dataLen = 0
+            while (pos + 8 <= b.size) {
+                val tag = String(b, pos, 4, Charsets.US_ASCII)
+                val size = bb.getInt(pos + 4)
+                if (tag == "fmt ") {
+                    ch = bb.getShort(pos + 10).toInt()
+                    rate = bb.getInt(pos + 12)
+                    bits = bb.getShort(pos + 22).toInt()
+                } else if (tag == "data") {
+                    dataStart = pos + 8
+                    dataLen = if (size < 0 || dataStart + size > b.size) b.size - dataStart else size
+                    break
+                }
+                if (size < 0) break
+                pos += 8 + size + (size and 1)
+            }
+            if (dataStart < 0 || bits != 16 || dataLen <= 1) return null
+            val shorts = ShortArray(dataLen / 2)
+            ByteBuffer.wrap(b, dataStart, dataLen).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts)
+            Clip(shorts, rate, if (ch == 2) 2 else 1, flushAt)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun newTrack(rate: Int, channels: Int): AudioTrack {
+        val mask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        val min = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
+        return AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(mask)
+                    .build()
+            )
+            .setBufferSizeInBytes(maxOf(min, rate * channels))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+    }
+
+    /** Si hay audífonos (cable, USB o Bluetooth) fuerza la salida hacia ellos. */
+    private fun routeToHeadphones(t: AudioTrack) {
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val wanted = setOf(
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLE_HEADSET
+            )
+            val d = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.type in wanted }
+            if (d?.id != t.preferredDevice?.id) t.setPreferredDevice(d)
+        } catch (e: Exception) {
+        }
+    }
+
+    /** Cuanto más atrasada va la voz, más rápido habla. */
+    private fun speedFor(lagMs: Long): Float = when {
+        lagMs < 1200 -> 1.0f
+        lagMs < 2200 -> 1.2f
+        lagMs < 3500 -> 1.4f
+        lagMs < 5000 -> 1.6f
+        else -> 1.8f
+    }
+
+    private fun playLoop() {
+        var curRate = 0
+        var curCh = 0
+        try {
+            while (running) {
+                val clip = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                val lag = SystemClock.elapsedRealtime() - clip.flushAt
+                if (lag > MAX_LAG_MS && queue.isNotEmpty()) continue
+
+                if (track == null || clip.rate != curRate || clip.channels != curCh) {
+                    try {
+                        track?.release()
+                    } catch (e: Exception) {
+                    }
+                    val nt = newTrack(clip.rate, clip.channels)
+                    track = nt
+                    curRate = clip.rate
+                    curCh = clip.channels
+                    nt.play()
+                }
+                val t = track ?: continue
+                routeToHeadphones(t)
+                try {
+                    t.playbackParams = PlaybackParams().setSpeed(speedFor(lag)).setPitch(1.0f)
+                } catch (e: Exception) {
+                }
+                var off = 0
+                while (running && off < clip.pcm.size) {
+                    val n = minOf(2400, clip.pcm.size - off)
+                    val w = t.write(clip.pcm, off, n)
+                    if (w <= 0) break
+                    off += w
+                }
+            }
+        } catch (e: InterruptedException) {
+            // se apagó el doblaje
+        } catch (e: Exception) {
+            say("Error al reproducir la voz: ${e.message}")
+        } finally {
+            try {
+                track?.pause()
+                track?.flush()
+                track?.release()
+            } catch (e: Exception) {
+            }
+            track = null
+        }
+    }
+
+    // ---------------------------------------------------------------- captura y reconocimiento
+
+    private fun captureLoop() {
         val dir = VoskModel.dir(ctx)
         if (dir == null) {
-            say("Falta la voz en inglés. Descárgala en la app (botón 3).")
+            say("Falta la voz en inglés. Descárgala en la app.")
             running = false
             onEnded()
             return
@@ -115,7 +321,7 @@ class Dubber(
             try {
                 Engine.ensureModel("en")
             } catch (e: Exception) {
-                say("No pude preparar el traductor de inglés. ¿Descargaste los idiomas (botón 3)?")
+                say("No pude preparar el traductor de inglés. ¿Descargaste los idiomas?")
             }
             LibVosk.setLogLevel(LogLevel.WARNINGS)
             val m = Model(dir.absolutePath)
@@ -207,9 +413,8 @@ class Dubber(
     }
 
     private fun onPartial(p: String) {
-        val text = p.trim()
-        if (text.isEmpty()) return
-        val w = text.split(" ")
+        val w = p.trim().split(" ").filter { it.isNotEmpty() }
+        if (w.isEmpty()) return
         val now = SystemClock.elapsedRealtime()
         if (utterStart == 0L) {
             utterStart = now
@@ -218,7 +423,7 @@ class Dubber(
         if (w.size < emitted) emitted = w.size
         // Se deja la última palabra sin enviar porque el reconocedor aún puede cambiarla.
         val available = w.size - 1 - emitted
-        if (available >= MAX_WORDS || (available >= MIN_WORDS && now - lastEmit > MAX_WAIT_MS)) {
+        if (available >= maxWords || (available >= minWords && now - lastEmit >= waitMs)) {
             send(w.subList(emitted, emitted + available), false)
             emitted += available
             lastEmit = now
@@ -240,8 +445,9 @@ class Dubber(
         if (words.isEmpty() || !running) return
         var t = words.joinToString(" ")
         t = t.replaceFirstChar { it.uppercase() }
-        if (endOfSentence) t += "."
+        t += if (endOfSentence) "." else ","
         val text = t
+        val flushAt = SystemClock.elapsedRealtime()
         try {
             translator.execute {
                 val es = try {
@@ -249,29 +455,9 @@ class Dubber(
                 } catch (e: Exception) {
                     null
                 }
-                if (!es.isNullOrBlank() && running) speak(es)
+                if (!es.isNullOrBlank() && running) synth(es, flushAt)
             }
         } catch (e: Exception) {
         }
-    }
-
-    private fun speak(t: String) {
-        val engine = tts ?: return
-        if (!ttsReady) return
-        val q = pending.get()
-        if (q >= 6) {
-            // Se atrasó demasiado: salta lo viejo para volver a estar al día.
-            engine.stop()
-            pending.set(0)
-        }
-        // El español dura más que el inglés: acelera la voz si se acumula cola.
-        val rate = when {
-            q >= 4 -> 1.6f
-            q >= 2 -> 1.4f
-            else -> 1.15f
-        }
-        engine.setSpeechRate(rate)
-        pending.incrementAndGet()
-        engine.speak(t, TextToSpeech.QUEUE_ADD, null, "u" + System.nanoTime())
     }
 }

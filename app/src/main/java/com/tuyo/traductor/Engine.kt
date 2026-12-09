@@ -31,6 +31,10 @@ object Engine {
     private val translators = HashMap<String, Translator>()
     private val ready = HashSet<String>()
 
+    /** Resumen de la última traducción de pantalla, para entender por qué no apareció nada. */
+    @Volatile
+    var lastReport: String = ""
+
     private val langId by lazy {
         LanguageIdentification.getClient(
             LanguageIdentificationOptions.Builder().setConfidenceThreshold(0.5f).build()
@@ -94,6 +98,12 @@ object Engine {
     private class Cand(val box: Rect, val text: String, val lang: String)
     private class Job(val box: Rect, val source: String, val task: Task<String>)
 
+    // Contadores de la última lectura: leídos, poca confianza, idioma no claro, ya en español.
+    private var nRead = 0
+    private var nLow = 0
+    private var nUnd = 0
+    private var nEs = 0
+
     /** Lee un reconocedor y agrega los bloques válidos. Devuelve cuántos bloques con idioma claro vio. */
     private fun collect(script: String, rec: TextRecognizer, img: InputImage, cands: MutableList<Cand>): Int {
         val res = try {
@@ -106,18 +116,28 @@ object Engine {
             val box = block.boundingBox ?: continue
             val raw = block.text.trim()
             if (raw.length < 2) continue
-            // Descarta texto mal leído (poca confianza del lector).
-            val confs = block.lines.map { it.confidence }
-            if (confs.isNotEmpty() && confs.average() < 0.5) continue
+            nRead++
+            // Descarta texto mal leído, pero ignora las confianzas en cero (el lector no las informa).
+            val confs = block.lines.map { it.confidence }.filter { it > 0f }
+            if (confs.isNotEmpty() && confs.average() < 0.5) {
+                nLow++
+                continue
+            }
             val lang = try {
                 Tasks.await(langId.identifyLanguage(raw))
             } catch (e: Exception) {
                 continue
             }
-            if (lang == "und" || lang.contains("-Latn")) continue
+            if (lang == "und" || lang.contains("-Latn")) {
+                nUnd++
+                continue
+            }
             if (!valid(script, lang)) continue
             seen++
-            if (lang == "es") continue
+            if (lang == "es") {
+                nEs++
+                continue
+            }
             if (cands.any { overlap(it.box, box) > 0.5f }) continue
             cands.add(Cand(box, raw, lang))
         }
@@ -125,6 +145,10 @@ object Engine {
     }
 
     fun translateScreen(bmp: Bitmap): List<Item> {
+        nRead = 0
+        nLow = 0
+        nUnd = 0
+        nEs = 0
         val img = InputImage.fromBitmap(bmp, 0)
         val cands = ArrayList<Cand>()
 
@@ -163,6 +187,8 @@ object Engine {
             if (t.trim().equals(j.source.trim(), ignoreCase = true)) continue
             out.add(Item(j.box, t))
         }
+        lastReport = "(Leí $nRead bloques: $nLow con poca confianza, $nUnd sin idioma claro, " +
+            "$nEs ya en español, ${cands.size} por traducir, ${out.size} traducidos.)"
         return out
     }
 }

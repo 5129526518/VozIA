@@ -3,6 +3,11 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// El número de versión lo pone GitHub en cada compilación (-Pvc=NUMERO).
+// La app compara este número con el de la última versión publicada para avisar de actualizaciones.
+val versionNumber = (project.findProperty("vc") as String?)?.toIntOrNull() ?: 3
+val hasKey = file("release.p12").exists()
+
 android {
     namespace = "com.tuyo.traductor"
     compileSdk = 34
@@ -11,17 +16,31 @@ android {
         applicationId = "com.tuyo.traductor"
         minSdk = 30
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = versionNumber
+        versionName = "build $versionNumber"
         // Solo teléfonos de 64 bits (tu Redmi lo es). Reduce el tamaño del APK.
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    // Firma fija: sin ella Android no deja actualizar encima de la versión instalada.
+    signingConfigs {
+        create("fija") {
+            if (hasKey) {
+                storeFile = file("release.p12")
+                storePassword = "traductor-key-2026"
+                keyAlias = "traductor"
+                keyPassword = "traductor-key-2026"
+                storeType = "pkcs12"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (hasKey) signingConfigs.getByName("fija") else signingConfigs.getByName("debug")
         }
     }
 

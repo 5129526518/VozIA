@@ -2,98 +2,77 @@ package com.tuyo.traductor
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import java.util.Locale
+import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
 
-    private val reqCapture = 1
-    private val reqPerm = 2
-    private lateinit var status: TextView
-    private lateinit var download: TextView
-    private var testTts: TextToSpeech? = null
+    private val bg = Color.parseColor("#0E1120")
+    private val card = Color.parseColor("#181C30")
+    private val accent = Color.parseColor("#FF8A5B")
+    private val accent2 = Color.parseColor("#7C5CFF")
+    private val ok = Color.parseColor("#4ADE80")
+    private val muted = Color.parseColor("#9AA0B8")
 
-    // Idiomas de texto que se descargan para la traducción dentro del teléfono.
-    private val modelTags = listOf("en", "fr", "de", "pt", "it", "ja", "ko", "zh")
+    private lateinit var statusPill: TextView
+    private lateinit var mainBtn: Button
+    private lateinit var hint: TextView
+    private lateinit var checklist: LinearLayout
+    private lateinit var updateCard: LinearLayout
+    private lateinit var updateText: TextView
+    private lateinit var updateBtn: Button
+    private lateinit var updateBar: ProgressBar
+    private lateinit var downloadBar: ProgressBar
+    private lateinit var downloadText: TextView
+    private lateinit var versionText: TextView
+    private val chips = ArrayList<TextView>()
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private var pendingUpdate: Updater.Info? = null
+    private var downloading = false
+    private var tts: TextToSpeech? = null
 
-    private fun text(s: String, size: Float, bold: Boolean = false): TextView =
-        TextView(this).apply {
-            text = s
-            textSize = size
-            setTextColor(0xFF151C2C.toInt())
-            if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(0, dp(6), 0, dp(6))
-        }
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private fun button(s: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = s
-            isAllCaps = false
-            setOnClickListener { onClick() }
-        }
+    private fun round(color: Int, r: Int = 18): GradientDrawable =
+        GradientDrawable().apply { setColor(color); cornerRadius = dp(r).toFloat() }
+
+    private fun prefs() = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+
+    // ---------------------------------------------------------------- ciclo de vida
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(28), dp(20), dp(28))
-        }
-        col.addView(text("Traductor de pantalla 0.2", 26f, true))
-        col.addView(
-            text(
-                "Dobla al español el audio de tus videos y traduce lo que ves en pantalla. " +
-                    "Todo se procesa dentro del teléfono. Haz los pasos en orden.",
-                15f
-            )
-        )
-        status = text("", 15f)
-        col.addView(status)
-
-        col.addView(button("1. Permitir mostrar encima de otras apps") {
-            startActivity(
-                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-            )
-        })
-        col.addView(button("2. Permitir micrófono y notificaciones") {
-            requestPermissions(
-                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS),
-                reqPerm
-            )
-        })
-        col.addView(button("3. Descargar voz e idiomas (con internet, una sola vez)") { downloadAll() })
-        download = text("", 14f)
-        col.addView(download)
-        col.addView(button("Probar la voz en español") { testVoice() })
-        col.addView(button("4. Quitar límite de batería (recomendado en Xiaomi)") {
-            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        })
-        col.addView(button("5. Activar traductor") { activate() })
-        col.addView(button("Detener traductor") {
-            startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_STOP))
-            refresh()
-        })
-        col.addView(
-            text(
-                "Al activar, Android pide permiso para grabar la pantalla: elige 'Toda la pantalla'. " +
-                    "Aparece una burbuja pequeña. Un toque la enciende (verde) o apaga (gris) el doblaje. " +
-                    "Mantenerla pulsada traduce la pantalla una vez. También puedes usar los botones de la notificación.",
-                14f
-            )
-        )
-
-        setContentView(ScrollView(this).apply { addView(col) })
+        window.statusBarColor = bg
+        window.navigationBarColor = bg
+        buildUi()
+        refresh()
+        checkUpdate(manual = false)
     }
 
     override fun onResume() {
@@ -102,98 +81,286 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        testTts?.shutdown()
+        tts?.shutdown()
         super.onDestroy()
     }
 
-    private fun mark(ok: Boolean) = if (ok) "✓" else "✗"
+    // ---------------------------------------------------------------- interfaz
+
+    private fun text(s: String, size: Float, color: Int, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            text = s
+            textSize = size
+            setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+
+    private fun cardBox(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = round(card)
+        setPadding(dp(18), dp(16), dp(18), dp(16))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(14) }
+    }
+
+    private fun smallButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 13f
+        setTextColor(Color.WHITE)
+        background = round(accent2, 12)
+        minHeight = 0
+        minimumHeight = 0
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        setOnClickListener { onClick() }
+    }
+
+    private fun buildUi() {
+        val root = ScrollView(this).apply { setBackgroundColor(bg); isFillViewport = true }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(28), dp(18), dp(32))
+        }
+        root.addView(col)
+
+        // Cabecera con el logo
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.logo)
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+        }
+        val titles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), 0, 0, 0)
+        }
+        titles.addView(text("Traductor", 26f, Color.WHITE, true))
+        versionText = text("", 12f, muted)
+        titles.addView(versionText)
+        header.addView(logo)
+        header.addView(titles)
+        col.addView(header)
+
+        // Aviso de actualización
+        updateCard = cardBox().apply {
+            background = round(Color.parseColor("#2A2150"))
+            visibility = View.GONE
+        }
+        updateCard.addView(text("Actualización disponible", 16f, Color.WHITE, true))
+        updateText = text("", 13f, Color.parseColor("#D8D4F5")).apply { setPadding(0, dp(4), 0, dp(10)) }
+        updateCard.addView(updateText)
+        updateBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
+        updateCard.addView(updateBar)
+        updateBtn = Button(this).apply {
+            text = "Actualizar ahora"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = round(accent, 14)
+            setOnClickListener { pendingUpdate?.let { startUpdate(it) } }
+        }
+        updateCard.addView(updateBtn)
+        col.addView(updateCard)
+
+        // Estado + botón principal
+        val main = cardBox()
+        statusPill = text("", 13f, Color.WHITE, true).apply {
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+        }
+        main.addView(statusPill, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        mainBtn = Button(this).apply {
+            isAllCaps = false
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.DEFAULT_BOLD
+            setOnClickListener { onMainClick() }
+        }
+        main.addView(mainBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(58)).apply { topMargin = dp(14) })
+        hint = text("", 12f, muted).apply { setPadding(0, dp(10), 0, 0) }
+        main.addView(hint)
+        col.addView(main)
+
+        // Preparación
+        val prep = cardBox()
+        prep.addView(text("Preparación", 16f, Color.WHITE, true))
+        checklist = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        prep.addView(checklist)
+        downloadBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
+        prep.addView(downloadBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+        downloadText = text("", 12f, muted)
+        prep.addView(downloadText)
+        col.addView(prep)
+
+        // Ajustes
+        val set = cardBox()
+        set.addView(text("Ajustes", 16f, Color.WHITE, true))
+
+        set.addView(text("Volumen del audio original", 13f, muted).apply { setPadding(0, dp(12), 0, 0) })
+        val duckLabel = text("", 13f, Color.WHITE, true)
+        set.addView(duckLabel)
+        val seek = SeekBar(this).apply {
+            max = 50
+            progress = Config.duck(this@MainActivity).coerceIn(0, 50)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    duckLabel.text = "$p %"
+                    if (fromUser) Config.setDuck(this@MainActivity, p)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        duckLabel.text = "${seek.progress} %"
+        set.addView(seek)
+        set.addView(text("Se aplica la próxima vez que actives el traductor.", 11f, muted))
+
+        set.addView(text("Retraso de la voz", 13f, muted).apply { setPadding(0, dp(14), 0, dp(6)) })
+        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val names = listOf("Rápido", "Equilibrado", "Preciso")
+        names.forEachIndexed { i, n ->
+            val c = TextView(this).apply {
+                text = n
+                gravity = Gravity.CENTER
+                textSize = 13f
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                setOnClickListener {
+                    Config.setLatency(this@MainActivity, i)
+                    paintChips()
+                }
+            }
+            chips.add(c)
+            chipRow.addView(c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i > 0) leftMargin = dp(8)
+            })
+        }
+        set.addView(chipRow)
+        set.addView(text(
+            "Rápido: ~2 s, frases cortas. Equilibrado: ~3 s. Preciso: ~4 s, traduce mejor.",
+            11f, muted).apply { setPadding(0, dp(6), 0, 0) })
+        paintChips()
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(16), 0, 0)
+        }
+        row.addView(smallButton("Probar la voz") { testVoice() })
+        row.addView(smallButton("Buscar actualizaciones") { checkUpdate(manual = true) }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
+        set.addView(row)
+        col.addView(set)
+
+        col.addView(text(
+            "Toca la burbuja para activar o apagar el doblaje. Mantenla pulsada para traducir lo que hay en pantalla.",
+            12f, muted).apply { setPadding(dp(4), dp(16), dp(4), 0) })
+
+        setContentView(root)
+    }
+
+    private fun paintChips() {
+        val sel = Config.latency(this)
+        chips.forEachIndexed { i, c ->
+            c.background = round(if (i == sel) accent2 else Color.parseColor("#252A44"), 12)
+            c.setTextColor(if (i == sel) Color.WHITE else muted)
+        }
+    }
+
+    // ---------------------------------------------------------------- estado
+
+    private fun overlayOk() = Settings.canDrawOverlays(this)
+    private fun micOk() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    private fun voiceOk() = VoskModel.dir(this) != null && prefs().getBoolean("langs_done", false)
+    private fun batteryOk() =
+        (getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
 
     private fun refresh() {
-        val overlay = Settings.canDrawOverlays(this)
-        val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val notif = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        val voice = VoskModel.dir(this) != null
-        status.text = "${mark(overlay)} Mostrar encima de otras apps\n" +
-            "${mark(mic)} Micrófono (para capturar el audio interno)\n" +
-            "${mark(notif)} Notificaciones\n" +
-            "${mark(voice)} Voz en inglés descargada\n" +
-            "${mark(OverlayService.running)} Traductor activo"
-    }
+        versionText.text = "Versión ${Updater.installedCode(this)}"
+        val running = OverlayService.running
+        val ready = overlayOk() && micOk() && voiceOk()
 
-    private fun ui(msg: String) {
-        runOnUiThread { download.text = msg }
-    }
+        statusPill.text = if (running) "● Activo" else "● Apagado"
+        statusPill.background = round(if (running) Color.parseColor("#14532D") else Color.parseColor("#3A3F5C"), 20)
+        statusPill.setTextColor(if (running) ok else Color.WHITE)
 
-    private fun downloadAll() {
-        Toast.makeText(this, "Descargando. No cierres la app hasta que diga Listo.", Toast.LENGTH_LONG).show()
-        Thread {
-            val voiceOk = VoskModel.download(this) { ui(it) }
-            var failed = 0
-            modelTags.forEachIndexed { i, tag ->
-                ui("Descargando idiomas ${i + 1} de ${modelTags.size} ($tag)…")
-                try {
-                    Engine.ensureModel(tag)
-                } catch (e: Exception) {
-                    failed++
-                }
-            }
-            ui(
-                when {
-                    !voiceOk -> "No se pudo descargar la voz en inglés. Revisa tu internet y toca el botón 3 otra vez."
-                    failed > 0 -> "Voz lista. Faltaron $failed idiomas: toca el botón 3 otra vez."
-                    else -> "✓ Listo: voz en inglés e idiomas descargados."
-                }
-            )
-            runOnUiThread { refresh() }
-        }.start()
-    }
+        mainBtn.text = if (running) "Detener" else "Activar traductor"
+        mainBtn.background = round(if (running) Color.parseColor("#C2410C") else accent, 16)
+        mainBtn.isEnabled = running || ready
+        mainBtn.alpha = if (mainBtn.isEnabled) 1f else 0.4f
+        hint.text = when {
+            running -> "Abre TikTok, Instagram o YouTube. La burbuja flotante controla todo."
+            ready -> "Todo listo. Al activar, Android te pedirá permiso para capturar la pantalla y el audio."
+            else -> "Completa la preparación de abajo para poder activar."
+        }
 
-    private fun testVoice() {
-        testTts?.shutdown()
-        var t: TextToSpeech? = null
-        t = TextToSpeech(this) { s ->
-            val e = t
-            if (s != TextToSpeech.SUCCESS || e == null) {
-                toast("No pude iniciar la voz del teléfono.")
-            } else if (!Tts.configure(e)) {
-                toast("Falta la voz en español. Ve a Ajustes > Texto a voz y descarga el idioma Español.")
-            } else {
-                toast("Si no oyes nada, sube el volumen de alarma.")
-                e.speak(
-                    "Hola, esta es la voz que traducirá tus videos al español.",
-                    TextToSpeech.QUEUE_FLUSH, null, "prueba"
-                )
+        checklist.removeAllViews()
+        addRow("Mostrar burbuja sobre otras apps", overlayOk(), "Permitir") {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        }
+        addRow("Micrófono y notificaciones", micOk(), "Permitir") {
+            val p = ArrayList<String>()
+            p.add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= 33) p.add(Manifest.permission.POST_NOTIFICATIONS)
+            requestPermissions(p.toTypedArray(), 1)
+        }
+        addRow("Voz y idiomas (descarga única, con internet)", voiceOk(), if (downloading) "Descargando…" else "Descargar") {
+            if (!downloading) downloadVoice()
+        }
+        addRow("Sin límite de batería (recomendado)", batteryOk(), "Permitir") {
+            try {
+                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName")))
+            } catch (e: Exception) {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
         }
-        testTts = t
     }
 
-    private fun toast(msg: String) {
-        runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+    private fun addRow(label: String, done: Boolean, action: String, onClick: () -> Unit) {
+        val r = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(2))
+        }
+        r.addView(text(if (done) "✓" else "○", 18f, if (done) ok else muted, true).apply {
+            setPadding(0, 0, dp(12), 0)
+        })
+        r.addView(text(label, 14f, Color.WHITE), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (!done) r.addView(smallButton(action, onClick))
+        checklist.addView(r)
     }
 
-    private fun activate() {
-        if (!Settings.canDrawOverlays(this)) {
-            Toast.makeText(this, "Primero haz el paso 1.", Toast.LENGTH_LONG).show()
-            return
-        }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "Haz el paso 2: sin ese permiso no se puede capturar el audio.", Toast.LENGTH_LONG).show()
-            return
-        }
-        if (VoskModel.dir(this) == null) {
-            Toast.makeText(this, "Haz el paso 3: falta descargar la voz en inglés.", Toast.LENGTH_LONG).show()
-            return
-        }
-        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), reqCapture)
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(code, perms, res)
+        refresh()
     }
 
-    @Deprecated("Deprecated in Java")
+    // ---------------------------------------------------------------- activar / detener
+
+    private fun onMainClick() {
+        if (OverlayService.running) {
+            startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_STOP))
+            window.decorView.postDelayed({ refresh() }, 400)
+        } else {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            @Suppress("DEPRECATION")
+            startActivityForResult(mpm.createScreenCaptureIntent(), 100)
+        }
+    }
+
+    @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == reqCapture) {
+        if (requestCode == 100) {
             if (resultCode == RESULT_OK && data != null) {
                 val i = Intent(this, OverlayService::class.java)
                     .putExtra(OverlayService.EXTRA_CODE, resultCode)
@@ -201,13 +368,129 @@ class MainActivity : Activity() {
                 startForegroundService(i)
                 moveTaskToBack(true)
             } else {
-                Toast.makeText(this, "No diste permiso para grabar la pantalla.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Sin ese permiso no puedo capturar el audio.", Toast.LENGTH_LONG).show()
             }
         }
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    // ---------------------------------------------------------------- descarga de voz e idiomas
+
+    private fun downloadVoice() {
+        downloading = true
+        downloadBar.visibility = View.VISIBLE
+        downloadBar.progress = 0
         refresh()
+        thread {
+            val good = VoskModel.download(this) { msg, pct ->
+                runOnUiThread {
+                    downloadText.text = msg
+                    if (pct >= 0) downloadBar.progress = pct * 80 / 100
+                }
+            }
+            if (good) {
+                val tags = listOf("en", "fr", "de", "pt", "it", "ja", "ko", "zh")
+                tags.forEachIndexed { i, t ->
+                    runOnUiThread {
+                        downloadText.text = "Descargando idioma ${i + 1} de ${tags.size}…"
+                        downloadBar.progress = 80 + (i * 20 / tags.size)
+                    }
+                    try {
+                        Engine.ensureModel(t)
+                    } catch (e: Exception) {
+                        // Si falla uno, el resto sigue; se reintenta al usarlo.
+                    }
+                }
+                prefs().edit().putBoolean("langs_done", true).apply()
+            }
+            runOnUiThread {
+                downloading = false
+                downloadBar.visibility = View.GONE
+                downloadText.text = if (good) "Listo." else "No se pudo descargar. Revisa tu internet e inténtalo otra vez."
+                refresh()
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- probar voz
+
+    private fun testVoice() {
+        tts?.shutdown()
+        tts = TextToSpeech(this) { status ->
+            val t = tts ?: return@TextToSpeech
+            if (status != TextToSpeech.SUCCESS) {
+                runOnUiThread { Toast.makeText(this, "El teléfono no tiene voz de síntesis.", Toast.LENGTH_LONG).show() }
+                return@TextToSpeech
+            }
+            if (!Tts.configure(t)) {
+                runOnUiThread {
+                    Toast.makeText(this, "Falta la voz en español. Instálala en Ajustes > Texto a voz.", Toast.LENGTH_LONG).show()
+                }
+                return@TextToSpeech
+            }
+            t.speak("Hola, esta es la voz que traducirá tus videos al español.", TextToSpeech.QUEUE_FLUSH, null, "test")
+        }
+    }
+
+    // ---------------------------------------------------------------- actualizaciones
+
+    private fun checkUpdate(manual: Boolean) {
+        thread {
+            val r = try {
+                Updater.check(this)
+            } catch (e: Exception) {
+                Updater.Result(null, "No pude comprobar: ${e.message}")
+            }
+            runOnUiThread {
+                val info = r.info
+                when {
+                    info != null -> {
+                        pendingUpdate = info
+                        updateText.text = "Hay una versión nueva (${info.tag}).\n" + info.notes.take(300)
+                        updateCard.visibility = View.VISIBLE
+                        if (!isFinishing) {
+                            AlertDialog.Builder(this)
+                                .setTitle("Actualización disponible")
+                                .setMessage("Hay una versión nueva (${info.tag}). ¿Actualizar ahora? Tus ajustes se conservan.")
+                                .setPositiveButton("Actualizar") { _, _ -> startUpdate(info) }
+                                .setNegativeButton("Después", null)
+                                .show()
+                        }
+                    }
+                    r.error != null -> if (manual) Toast.makeText(this, r.error, Toast.LENGTH_LONG).show()
+                    else -> if (manual) Toast.makeText(this, "Ya tienes la última versión.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun startUpdate(info: Updater.Info) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(this, "Permite instalar desde esta app y vuelve a tocar Actualizar.", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            return
+        }
+        if (downloading) return
+        downloading = true
+        updateBtn.isEnabled = false
+        updateBar.visibility = View.VISIBLE
+        updateBar.progress = 0
+        thread {
+            try {
+                val apk = Updater.download(this, info.url) { p ->
+                    runOnUiThread { updateBar.progress = p; updateBtn.text = "Descargando $p %" }
+                }
+                runOnUiThread { updateBtn.text = "Instalando…" }
+                Updater.install(this, apk)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "No se pudo actualizar: ${e.message}", Toast.LENGTH_LONG).show()
+                    updateBtn.text = "Actualizar ahora"
+                    updateBtn.isEnabled = true
+                    updateBar.visibility = View.GONE
+                }
+            } finally {
+                downloading = false
+            }
+        }
     }
 }

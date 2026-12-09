@@ -301,7 +301,7 @@ class OverlayService : Service() {
         dismissResult()
         if (items.isEmpty()) {
             bmp.recycle()
-            toast("No encontré texto para traducir.")
+            toast("No encontré texto para traducir. ${Engine.lastReport}")
             return
         }
         val v = ResultView(this, bmp, items) { dismissResult() }
@@ -496,7 +496,7 @@ class OverlayService : Service() {
             }
             val origM = p.getInt("music", am.getStreamVolume(AudioManager.STREAM_MUSIC))
             val origA = p.getInt("alarm", am.getStreamVolume(AudioManager.STREAM_ALARM))
-            val low = if (origM <= 1) origM else maxOf(1, Math.round(origM * DUCK))
+            val low = if (origM <= 1) origM else maxOf(1, Math.round(origM * (Config.duck(this) / 100f)))
             am.setStreamVolume(AudioManager.STREAM_MUSIC, low, 0)
             val wantA = maxOf(origA, Math.round(am.getStreamMaxVolume(AudioManager.STREAM_ALARM) * 0.7f))
             am.setStreamVolume(AudioManager.STREAM_ALARM, wantA, 0)

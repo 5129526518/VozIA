@@ -20,15 +20,18 @@ object VoskModel {
         return if (File(d, "am").exists()) d else null
     }
 
-    /** Devuelve true si el modelo quedó listo. Bloquea: usar en un hilo de fondo. */
-    fun download(ctx: Context, progress: (String) -> Unit): Boolean {
+    /**
+     * Devuelve true si el modelo quedó listo. Bloquea: usar en un hilo de fondo.
+     * [progress] recibe un mensaje y el porcentaje (0 a 100, o -1 si no se sabe).
+     */
+    fun download(ctx: Context, progress: (String, Int) -> Unit): Boolean {
         if (dir(ctx) != null) return true
         for (url in URLS) {
             try {
-                progress("Descargando voz en inglés…")
+                progress("Descargando voz en inglés…", 0)
                 val zip = File(ctx.cacheDir, "vosk.zip")
                 fetch(url, zip, progress)
-                progress("Instalando voz en inglés…")
+                progress("Instalando voz en inglés…", -1)
                 val tmp = File(ctx.filesDir, "vosk-en.tmp")
                 tmp.deleteRecursively()
                 unzip(zip, tmp)
@@ -37,13 +40,13 @@ object VoskModel {
                 target.deleteRecursively()
                 if (tmp.renameTo(target) && dir(ctx) != null) return true
             } catch (e: Exception) {
-                progress("Falló una descarga (${e.message}). Pruebo con otra…")
+                progress("Falló una descarga (${e.message}). Pruebo con otra…", -1)
             }
         }
         return false
     }
 
-    private fun fetch(url: String, out: File, progress: (String) -> Unit) {
+    private fun fetch(url: String, out: File, progress: (String, Int) -> Unit) {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 20000
         c.readTimeout = 30000
@@ -63,9 +66,9 @@ object VoskModel {
                     done += n
                     if (total > 0) {
                         val pct = (done * 100 / total).toInt()
-                        if (pct != lastShown && pct % 5 == 0) {
+                        if (pct != lastShown) {
                             lastShown = pct
-                            progress("Descargando voz en inglés… $pct%")
+                            progress("Descargando voz en inglés… $pct%", pct)
                         }
                     }
                 }
