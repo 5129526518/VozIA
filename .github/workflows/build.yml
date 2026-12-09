@@ -5,21 +5,41 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
+
+      - name: Preparar firma
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > app/release.p12
+            echo "Llave de firma lista."
+          else
+            echo "No hay llave de firma. Se usara la de pruebas y la app no podra actualizarse encima."
+          fi
+
       - name: Compilar
-        run: gradle assembleDebug --no-daemon --stacktrace
-      - uses: actions/upload-artifact@v4
-        with:
-          name: TraductorPantalla-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+        run: gradle assembleRelease -Pvc=${{ github.run_number }} --no-daemon --stacktrace
+
+      - name: Publicar version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk traductor.apk
+          gh release create "v${{ github.run_number }}" traductor.apk --title "Version ${{ github.run_number }}" --notes "Version automatica numero ${{ github.run_number }}." --latest
