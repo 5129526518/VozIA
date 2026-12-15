@@ -7,38 +7,45 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.zip.ZipInputStream
 
-/** Descarga y guarda el modelo de voz en inglés (una sola vez). */
+/** Descarga y guarda los modelos de reconocimiento de voz (uno por idioma, una sola vez). */
 object VoskModel {
-    // Primero el modelo grande (más preciso). Si falla, el pequeño.
-    private val URLS = listOf(
-        "https://alphacephei.com/vosk/models/vosk-model-en-us-0.22-lgraph.zip",
-        "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+    private const val BASE = "https://alphacephei.com/vosk/models/"
+
+    // Para inglés se intenta primero el modelo grande (más preciso) y, si falla, el pequeño.
+    private val URLS = mapOf(
+        "en" to listOf("vosk-model-en-us-0.22-lgraph.zip", "vosk-model-small-en-us-0.15.zip"),
+        "ru" to listOf("vosk-model-small-ru-0.22.zip"),
+        "zh" to listOf("vosk-model-small-cn-0.22.zip"),
+        "ko" to listOf("vosk-model-small-ko-0.22.zip"),
+        "ja" to listOf("vosk-model-small-ja-0.22.zip"),
+        "it" to listOf("vosk-model-small-it-0.22.zip")
     )
 
-    fun dir(ctx: Context): File? {
-        val d = File(ctx.filesDir, "vosk-en")
-        return if (File(d, "am").exists()) d else null
+    fun dir(ctx: Context, lang: String): File? {
+        val d = File(ctx.filesDir, "vosk-$lang")
+        return if (File(d, "am").exists() || File(d, "conf").exists()) d else null
     }
 
     /**
      * Devuelve true si el modelo quedó listo. Bloquea: usar en un hilo de fondo.
      * [progress] recibe un mensaje y el porcentaje (0 a 100, o -1 si no se sabe).
      */
-    fun download(ctx: Context, progress: (String, Int) -> Unit): Boolean {
-        if (dir(ctx) != null) return true
-        for (url in URLS) {
+    fun download(ctx: Context, lang: String, progress: (String, Int) -> Unit): Boolean {
+        if (dir(ctx, lang) != null) return true
+        val nombre = Config.LANGS.firstOrNull { it.first == lang }?.second ?: lang
+        for (file in URLS[lang] ?: return false) {
             try {
-                progress("Descargando voz en inglés…", 0)
+                progress("Descargando voz en $nombre…", 0)
                 val zip = File(ctx.cacheDir, "vosk.zip")
-                fetch(url, zip, progress)
-                progress("Instalando voz en inglés…", -1)
-                val tmp = File(ctx.filesDir, "vosk-en.tmp")
+                fetch(BASE + file, zip, nombre, progress)
+                progress("Instalando voz en $nombre…", -1)
+                val tmp = File(ctx.filesDir, "vosk-$lang.tmp")
                 tmp.deleteRecursively()
                 unzip(zip, tmp)
                 zip.delete()
-                val target = File(ctx.filesDir, "vosk-en")
+                val target = File(ctx.filesDir, "vosk-$lang")
                 target.deleteRecursively()
-                if (tmp.renameTo(target) && dir(ctx) != null) return true
+                if (tmp.renameTo(target) && dir(ctx, lang) != null) return true
             } catch (e: Exception) {
                 progress("Falló una descarga (${e.message}). Pruebo con otra…", -1)
             }
@@ -46,7 +53,7 @@ object VoskModel {
         return false
     }
 
-    private fun fetch(url: String, out: File, progress: (String, Int) -> Unit) {
+    private fun fetch(url: String, out: File, nombre: String, progress: (String, Int) -> Unit) {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 20000
         c.readTimeout = 30000
@@ -68,7 +75,7 @@ object VoskModel {
                         val pct = (done * 100 / total).toInt()
                         if (pct != lastShown) {
                             lastShown = pct
-                            progress("Descargando voz en inglés… $pct%", pct)
+                            progress("Descargando voz en $nombre… $pct%", pct)
                         }
                     }
                 }

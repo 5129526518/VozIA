@@ -26,6 +26,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.util.Locale
@@ -52,6 +53,8 @@ class MainActivity : Activity() {
     private lateinit var downloadText: TextView
     private lateinit var versionText: TextView
     private val chips = ArrayList<TextView>()
+    private val langChips = ArrayList<TextView>()
+    private lateinit var voiceLabel: TextView
 
     private var pendingUpdate: Updater.Info? = null
     private var downloading = false
@@ -250,14 +253,84 @@ class MainActivity : Activity() {
             11f, muted).apply { setPadding(0, dp(6), 0, 0) })
         paintChips()
 
+        // Idioma de los videos
+        set.addView(text("Idioma de los videos", 13f, muted).apply { setPadding(0, dp(16), 0, dp(6)) })
+        val langRowA = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val langRowB = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        Config.LANGS.forEachIndexed { i, pair ->
+            val c = TextView(this).apply {
+                text = pair.second
+                gravity = Gravity.CENTER
+                textSize = 13f
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+                setOnClickListener {
+                    Config.setLang(this@MainActivity, pair.first)
+                    paintLangs()
+                    refresh()
+                }
+            }
+            langChips.add(c)
+            (if (i < 3) langRowA else langRowB).addView(
+                c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (i % 3 > 0) leftMargin = dp(8)
+                }
+            )
+        }
+        set.addView(langRowA)
+        set.addView(langRowB, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+        set.addView(text(
+            "Cada idioma necesita su voz (descarga única, en la lista de arriba). El texto de la pantalla se traduce de cualquier idioma.",
+            11f, muted).apply { setPadding(0, dp(6), 0, 0) })
+        paintLangs()
+
+        // Traducción en línea
+        val sw = Switch(this).apply {
+            text = "Traducción en línea (mejor calidad)"
+            setTextColor(Color.WHITE)
+            isChecked = Config.online(this@MainActivity)
+            setPadding(0, dp(16), 0, 0)
+            setOnCheckedChangeListener { _, v -> Config.setOnline(this@MainActivity, v) }
+        }
+        set.addView(sw)
+        set.addView(text(
+            "Encendido: solo el texto (nunca el audio ni imágenes) se envía a Google Translate. Traduce mucho mejor. " +
+                "Apagado: todo queda en tu teléfono, pero traduce peor.",
+            11f, muted).apply { setPadding(0, dp(4), 0, 0) })
+
+        // Voz
+        set.addView(text("Voz en español", 13f, muted).apply { setPadding(0, dp(16), 0, 0) })
+        voiceLabel = text("", 13f, Color.WHITE, true)
+        set.addView(voiceLabel)
+        paintVoice()
+        set.addView(text("Tono de la voz (más bajo = más grave)", 11f, muted).apply { setPadding(0, dp(8), 0, 0) })
+        set.addView(SeekBar(this).apply {
+            max = 40
+            progress = Config.pitch(this@MainActivity) - 80
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) Config.setPitch(this@MainActivity, 80 + p)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        })
+        set.addView(text(
+            "Para más voces: Ajustes del teléfono > Texto a voz > Google > Instalar datos de voz.",
+            11f, muted))
+
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(16), 0, 0)
         }
-        row.addView(smallButton("Probar la voz") { testVoice() })
-        row.addView(smallButton("Buscar actualizaciones") { checkUpdate(manual = true) }, LinearLayout.LayoutParams(
+        row.addView(smallButton("Elegir voz") { pickVoice() })
+        row.addView(smallButton("Probar") { testVoice() }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
         set.addView(row)
+        set.addView(smallButton("Buscar actualizaciones") { checkUpdate(manual = true) }.also {
+            it.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
+        })
         col.addView(set)
 
         col.addView(text(
@@ -265,6 +338,20 @@ class MainActivity : Activity() {
             12f, muted).apply { setPadding(dp(4), dp(16), dp(4), 0) })
 
         setContentView(root)
+    }
+
+    private fun paintLangs() {
+        val sel = Config.lang(this)
+        langChips.forEachIndexed { i, c ->
+            val on = Config.LANGS[i].first == sel
+            c.background = round(if (on) accent2 else Color.parseColor("#252A44"), 12)
+            c.setTextColor(if (on) Color.WHITE else muted)
+        }
+    }
+
+    private fun paintVoice() {
+        val v = Config.voice(this)
+        voiceLabel.text = if (v.isEmpty()) "Automática" else v
     }
 
     private fun paintChips() {
@@ -279,7 +366,7 @@ class MainActivity : Activity() {
 
     private fun overlayOk() = Settings.canDrawOverlays(this)
     private fun micOk() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    private fun voiceOk() = VoskModel.dir(this) != null && prefs().getBoolean("langs_done", false)
+    private fun voiceOk() = VoskModel.dir(this, Config.lang(this)) != null
     private fun batteryOk() =
         (getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
 
@@ -312,7 +399,7 @@ class MainActivity : Activity() {
             if (Build.VERSION.SDK_INT >= 33) p.add(Manifest.permission.POST_NOTIFICATIONS)
             requestPermissions(p.toTypedArray(), 1)
         }
-        addRow("Voz y idiomas (descarga única, con internet)", voiceOk(), if (downloading) "Descargando…" else "Descargar") {
+        addRow("Voz para entender ${Config.langName(this)} (descarga única)", voiceOk(), if (downloading) "Descargando…" else "Descargar") {
             if (!downloading) downloadVoice()
         }
         addRow("Sin límite de batería (recomendado)", batteryOk(), "Permitir") {
@@ -376,31 +463,28 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- descarga de voz e idiomas
 
     private fun downloadVoice() {
+        val lang = Config.lang(this)
         downloading = true
         downloadBar.visibility = View.VISIBLE
         downloadBar.progress = 0
         refresh()
         thread {
-            val good = VoskModel.download(this) { msg, pct ->
+            val good = VoskModel.download(this, lang) { msg, pct ->
                 runOnUiThread {
                     downloadText.text = msg
-                    if (pct >= 0) downloadBar.progress = pct * 80 / 100
+                    if (pct >= 0) downloadBar.progress = pct * 90 / 100
                 }
             }
             if (good) {
-                val tags = listOf("en", "fr", "de", "pt", "it", "ja", "ko", "zh")
-                tags.forEachIndexed { i, t ->
-                    runOnUiThread {
-                        downloadText.text = "Descargando idioma ${i + 1} de ${tags.size}…"
-                        downloadBar.progress = 80 + (i * 20 / tags.size)
-                    }
-                    try {
-                        Engine.ensureModel(t)
-                    } catch (e: Exception) {
-                        // Si falla uno, el resto sigue; se reintenta al usarlo.
-                    }
+                runOnUiThread {
+                    downloadText.text = "Descargando el traductor sin internet…"
+                    downloadBar.progress = 92
                 }
-                prefs().edit().putBoolean("langs_done", true).apply()
+                try {
+                    Engine.ensureModel(lang)
+                } catch (e: Exception) {
+                    // Es solo el respaldo sin internet; se reintenta cuando haga falta.
+                }
             }
             runOnUiThread {
                 downloading = false
@@ -421,13 +505,45 @@ class MainActivity : Activity() {
                 runOnUiThread { Toast.makeText(this, "El teléfono no tiene voz de síntesis.", Toast.LENGTH_LONG).show() }
                 return@TextToSpeech
             }
-            if (!Tts.configure(t)) {
+            if (!Tts.configure(t, this)) {
                 runOnUiThread {
                     Toast.makeText(this, "Falta la voz en español. Instálala en Ajustes > Texto a voz.", Toast.LENGTH_LONG).show()
                 }
                 return@TextToSpeech
             }
             t.speak("Hola, esta es la voz que traducirá tus videos al español.", TextToSpeech.QUEUE_FLUSH, null, "test")
+        }
+    }
+
+    private fun pickVoice() {
+        tts?.shutdown()
+        tts = TextToSpeech(this) { status ->
+            val t = tts
+            if (t == null || status != TextToSpeech.SUCCESS) {
+                runOnUiThread { Toast.makeText(this, "El teléfono no tiene voz de síntesis.", Toast.LENGTH_LONG).show() }
+                return@TextToSpeech
+            }
+            val voices = Tts.spanishVoices(t)
+            runOnUiThread {
+                if (voices.isEmpty()) {
+                    Toast.makeText(this, "No hay voces en español. Instálalas en Ajustes > Texto a voz.", Toast.LENGTH_LONG).show()
+                } else {
+                    val names = ArrayList<String>()
+                    names.add("Automática (la mejor disponible)")
+                    for (v in voices) {
+                        names.add(v.name + "  (" + v.locale.country + (if (v.isNetworkConnectionRequired) ", en línea" else "") + ")")
+                    }
+                    AlertDialog.Builder(this)
+                        .setTitle("Elige una voz")
+                        .setItems(names.toTypedArray()) { _, i ->
+                            Config.setVoice(this, if (i == 0) "" else voices[i - 1].name)
+                            paintVoice()
+                            Tts.configure(t, this)
+                            t.speak("Hola, así sonará la traducción de tus videos.", TextToSpeech.QUEUE_FLUSH, null, "demo")
+                        }
+                        .show()
+                }
+            }
         }
     }
 

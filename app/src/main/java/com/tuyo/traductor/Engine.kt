@@ -1,8 +1,8 @@
 package com.tuyo.traductor
 
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Rect
-import com.google.android.gms.tasks.Task
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.languageid.LanguageIdentification
@@ -18,18 +18,24 @@ import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Un bloque de texto de la pantalla ya traducido al español. */
 data class Item(val box: Rect, val text: String)
 
 /**
- * Lee el texto de una imagen, detecta el idioma y lo traduce al español.
- * Todo corre dentro del teléfono. Solo se descargan los modelos de idioma, una vez.
+ * Lee el texto de una imagen y lo traduce al español.
+ * Con internet usa Google Translate (mejor calidad, detecta el idioma solo).
+ * Sin internet, o si el usuario lo apaga, usa los modelos pequeños del teléfono.
  * Estas funciones bloquean: llamarlas siempre desde un hilo de fondo.
  */
 object Engine {
     private val translators = HashMap<String, Translator>()
     private val ready = HashSet<String>()
+    private val pool = Executors.newFixedThreadPool(6) { r -> Thread(r).also { it.isDaemon = true } }
 
     /** Resumen de la última traducción de pantalla, para entender por qué no apareció nada. */
     @Volatile
@@ -37,16 +43,17 @@ object Engine {
 
     private val langId by lazy {
         LanguageIdentification.getClient(
-            LanguageIdentificationOptions.Builder().setConfidenceThreshold(0.5f).build()
+            LanguageIdentificationOptions.Builder().setConfidenceThreshold(0.4f).build()
         )
     }
 
+    // Orden importa: si dos lectores ven el mismo texto, gana el primero.
     private val recognizers: List<Pair<String, TextRecognizer>> by lazy {
         listOf(
             "latin" to TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS),
-            "zh" to TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()),
+            "ko" to TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()),
             "ja" to TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()),
-            "ko" to TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
+            "zh" to TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
         )
     }
 
@@ -72,7 +79,7 @@ object Engine {
         ensureReady(src)
     }
 
-    /** Traduce [text] del idioma [tag] (por ejemplo "en") al español. Devuelve null si no aplica. */
+    /** Traduce con el modelo del teléfono. Devuelve null si no aplica. */
     fun translate(text: String, tag: String): String? {
         val src = TranslateLanguage.fromLanguageTag(tag) ?: return null
         if (src == TranslateLanguage.SPANISH) return null
@@ -80,11 +87,44 @@ object Engine {
         return Tasks.await(translatorFor(src).translate(text))
     }
 
-    private fun valid(script: String, lang: String): Boolean = when (script) {
-        "zh" -> lang == "zh"
-        "ja" -> lang == "ja"
-        "ko" -> lang == "ko"
-        else -> lang != "zh" && lang != "ja" && lang != "ko"
+    /** Traduce [text] del idioma [tag]: por internet si [online], y si falla con el modelo del teléfono. */
+    fun translateAny(text: String, tag: String, online: Boolean): String? {
+        if (online) {
+            val r = Online.translate(text, tag)
+            if (r != null) return r.text
+        }
+        return translate(text, tag)
+    }
+
+    // ---------------------------------------------------------------- pantalla
+
+    private fun scriptOf(s: String): String {
+        var han = 0
+        var kana = 0
+        var hangul = 0
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            when (Character.UnicodeScript.of(cp)) {
+                Character.UnicodeScript.HAN -> han++
+                Character.UnicodeScript.HIRAGANA, Character.UnicodeScript.KATAKANA -> kana++
+                Character.UnicodeScript.HANGUL -> hangul++
+                else -> {}
+            }
+            i += Character.charCount(cp)
+        }
+        return when {
+            hangul > 0 -> "ko"
+            kana > 0 -> "ja"
+            han > 0 -> "zh"
+            else -> "latin"
+        }
+    }
+
+    private fun looksLikeText(s: String): Boolean {
+        var letters = 0
+        for (ch in s) if (Character.isLetter(ch)) letters++
+        return letters >= 2 && letters * 2 >= s.count { !it.isWhitespace() }
     }
 
     private fun overlap(a: Rect, b: Rect): Float {
@@ -95,100 +135,120 @@ object Engine {
         return if (smaller <= 0L) 0f else inter.toFloat() / smaller
     }
 
-    private class Cand(val box: Rect, val text: String, val lang: String)
-    private class Job(val box: Rect, val source: String, val task: Task<String>)
+    private class Cand(val box: Rect, val raw: String, val script: String)
 
-    // Contadores de la última lectura: leídos, poca confianza, idioma no claro, ya en español.
-    private var nRead = 0
-    private var nLow = 0
-    private var nUnd = 0
-    private var nEs = 0
-
-    /** Lee un reconocedor y agrega los bloques válidos. Devuelve cuántos bloques con idioma claro vio. */
-    private fun collect(script: String, rec: TextRecognizer, img: InputImage, cands: MutableList<Cand>): Int {
-        val res = try {
-            Tasks.await(rec.process(img))
-        } catch (e: Exception) {
-            return 0
+    /** True si la captura es (casi) toda negra: pasa cuando la app bloquea las capturas de pantalla. */
+    private fun mostlyBlack(bmp: Bitmap): Boolean {
+        var dark = 0
+        var n = 0
+        val sx = maxOf(1, bmp.width / 24)
+        val sy = maxOf(1, bmp.height / 40)
+        var y = 0
+        while (y < bmp.height) {
+            var x = 0
+            while (x < bmp.width) {
+                val c = bmp.getPixel(x, y)
+                if (Color.red(c) < 6 && Color.green(c) < 6 && Color.blue(c) < 6) dark++
+                n++
+                x += sx
+            }
+            y += sy
         }
-        var seen = 0
-        for (block in res.textBlocks) {
-            val box = block.boundingBox ?: continue
-            val raw = block.text.trim()
-            if (raw.length < 2) continue
-            nRead++
-            // Descarta texto mal leído, pero ignora las confianzas en cero (el lector no las informa).
-            val confs = block.lines.map { it.confidence }.filter { it > 0f }
-            if (confs.isNotEmpty() && confs.average() < 0.5) {
-                nLow++
-                continue
-            }
-            val lang = try {
-                Tasks.await(langId.identifyLanguage(raw))
-            } catch (e: Exception) {
-                continue
-            }
-            if (lang == "und" || lang.contains("-Latn")) {
-                nUnd++
-                continue
-            }
-            if (!valid(script, lang)) continue
-            seen++
-            if (lang == "es") {
-                nEs++
-                continue
-            }
-            if (cands.any { overlap(it.box, box) > 0.5f }) continue
-            cands.add(Cand(box, raw, lang))
-        }
-        return seen
+        return n > 0 && dark * 100 / n >= 99
     }
 
-    fun translateScreen(bmp: Bitmap): List<Item> {
-        nRead = 0
-        nLow = 0
-        nUnd = 0
-        nEs = 0
-        val img = InputImage.fromBitmap(bmp, 0)
-        val cands = ArrayList<Cand>()
-
-        // Primero solo el lector de alfabeto latino (rápido). Los de chino, japonés y coreano
-        // solo se usan si el latino no encontró ningún texto con idioma claro.
-        var seen = collect(recognizers[0].first, recognizers[0].second, img, cands)
-        if (seen == 0) {
-            for (i in 1 until recognizers.size) {
-                seen += collect(recognizers[i].first, recognizers[i].second, img, cands)
+    private fun translateBlock(c: Cand, online: Boolean, es: AtomicInteger): String? {
+        val joiner = if (c.script == "ja" || c.script == "zh") "" else " "
+        val source = c.raw.lines().joinToString(joiner) { it.trim() }.trim()
+        if (online) {
+            val r = Online.translate(source, "auto")
+            if (r != null) {
+                if (r.lang == "es") {
+                    es.incrementAndGet()
+                    return null
+                }
+                return if (r.text.trim().equals(source, ignoreCase = true)) null else r.text
             }
         }
-
-        // Traduce todos los bloques en paralelo.
-        val jobs = ArrayList<Job>()
-        for (c in cands.take(60)) {
-            val src = TranslateLanguage.fromLanguageTag(c.lang) ?: continue
-            if (src == TranslateLanguage.SPANISH) continue
+        // Sin internet (o falló): modelo del teléfono.
+        val lang = if (c.script == "latin") {
             try {
-                ensureReady(src)
+                Tasks.await(langId.identifyLanguage(source))
+            } catch (e: Exception) {
+                "und"
+            }
+        } else c.script
+        if (lang == "und" || lang == "es" || lang.contains("-Latn")) return null
+        val t = try {
+            translate(source, lang)
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        return if (t.trim().equals(source, ignoreCase = true)) null else t
+    }
+
+    fun translateScreen(online: Boolean, bmp: Bitmap): List<Item> {
+        if (mostlyBlack(bmp)) {
+            lastReport = "La captura salió negra: esta app bloquea las capturas de pantalla."
+            return emptyList()
+        }
+        val img = InputImage.fromBitmap(bmp, 0)
+        var nRead = 0
+        var nLow = 0
+        var nSkip = 0
+        val cands = ArrayList<Cand>()
+
+        // Los cuatro lectores trabajan a la vez.
+        val tasks = recognizers.map { (name, rec) -> name to rec.process(img) }
+        for ((name, t) in tasks) {
+            val res = try {
+                Tasks.await(t)
             } catch (e: Exception) {
                 continue
             }
-            val joiner = if (c.lang == "ja" || c.lang == "zh") "" else " "
-            val source = c.text.lines().joinToString(joiner) { it.trim() }
-            jobs.add(Job(c.box, source, translatorFor(src).translate(source)))
+            for (block in res.textBlocks) {
+                val box = block.boundingBox ?: continue
+                val raw = block.text.trim()
+                if (raw.length < 2) continue
+                nRead++
+                val sc = scriptOf(raw)
+                // Cada lector solo aporta su propio alfabeto.
+                if (sc != name) {
+                    nSkip++
+                    continue
+                }
+                if (sc == "latin") {
+                    if (!looksLikeText(raw)) {
+                        nSkip++
+                        continue
+                    }
+                    val confs = block.lines.map { it.confidence }.filter { it > 0f }
+                    if (confs.isNotEmpty() && confs.average() < 0.4) {
+                        nLow++
+                        continue
+                    }
+                }
+                if (cands.any { overlap(it.box, box) > 0.5f }) continue
+                cands.add(Cand(box, raw, sc))
+            }
         }
 
+        val es = AtomicInteger(0)
+        val jobs = ArrayList<Pair<Cand, Future<String?>>>()
+        for (c in cands.take(50)) {
+            jobs.add(c to pool.submit(Callable { translateBlock(c, online, es) }))
+        }
         val out = ArrayList<Item>()
-        for (j in jobs) {
+        for ((c, f) in jobs) {
             val t = try {
-                Tasks.await(j.task)
+                f.get()
             } catch (e: Exception) {
                 null
             } ?: continue
-            // Si la traducción es igual al original (nombres, marcas), no hace falta taparlo.
-            if (t.trim().equals(j.source.trim(), ignoreCase = true)) continue
-            out.add(Item(j.box, t))
+            out.add(Item(c.box, t))
         }
-        lastReport = "(Leí $nRead bloques: $nLow con poca confianza, $nUnd sin idioma claro, " +
-            "$nEs ya en español, ${cands.size} por traducir, ${out.size} traducidos.)"
+        lastReport = "(Leí $nRead bloques: $nLow con poca confianza, $nSkip descartados, " +
+            "${es.get()} ya en español, ${cands.size} por traducir, ${out.size} traducidos.)"
         return out
     }
 }

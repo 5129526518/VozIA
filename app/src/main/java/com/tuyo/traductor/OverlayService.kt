@@ -78,6 +78,7 @@ class OverlayService : Service() {
     private var dpi = 0
     private var started = false
     private var busy = false
+    private var frameSeq = 0L
 
     // Burbuja
     private var bubble: TextView? = null
@@ -99,6 +100,7 @@ class OverlayService : Service() {
             synchronized(lock) {
                 latest?.close()
                 latest = img
+                frameSeq++
             }
         }
     }
@@ -259,21 +261,20 @@ class OverlayService : Service() {
             setupReader(curW, curH)
         }
 
+        val seq0 = synchronized(lock) { frameSeq }
         main.post { bubble?.visibility = View.INVISIBLE }
-        synchronized(lock) {
-            latest?.close()
-            latest = null
-        }
 
         work.execute {
             var bmp: Bitmap? = null
             try {
-                Thread.sleep(450)
-                for (i in 0 until 4) {
-                    bmp = synchronized(lock) { latest?.let { imageToBitmap(it) } }
-                    if (bmp != null) break
-                    Thread.sleep(300)
+                // Espera un cuadro nuevo sin la burbuja. Si la pantalla está quieta no llega ninguno
+                // y entonces se usa el último que hay (que es el mismo contenido).
+                for (i in 0 until 8) {
+                    Thread.sleep(150)
+                    if (synchronized(lock) { frameSeq } > seq0) break
                 }
+                Thread.sleep(120)
+                bmp = synchronized(lock) { latest?.let { imageToBitmap(it) } }
             } catch (e: Exception) {
                 bmp = null
             }
@@ -286,7 +287,7 @@ class OverlayService : Service() {
             val shot: Bitmap = bmp
             toast("Traduciendo pantalla…")
             try {
-                val items = Engine.translateScreen(shot)
+                val items = Engine.translateScreen(Config.online(this), shot)
                 main.post { showResult(shot, items) }
             } catch (e: Exception) {
                 toast("Error al traducir: ${e.message}")
@@ -450,8 +451,8 @@ class OverlayService : Service() {
             toast("Falta el permiso de micrófono (paso 2). Lo necesita Android para capturar el audio interno.")
             return
         }
-        if (VoskModel.dir(this) == null) {
-            toast("Falta la voz en inglés. Descárgala en la app (botón 3).")
+        if (VoskModel.dir(this, Config.lang(this)) == null) {
+            toast("Falta la voz para ${Config.langName(this)}. Descárgala en la app.")
             return
         }
         val p = projection ?: return

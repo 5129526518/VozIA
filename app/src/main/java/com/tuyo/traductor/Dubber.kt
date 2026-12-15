@@ -55,11 +55,19 @@ class Dubber(
         private const val MAX_LAG_MS = 6000L
 
         // Preajustes: 0 rápido, 1 equilibrado, 2 preciso.
-        private val MIN_WORDS = intArrayOf(4, 6, 8)
-        private val MAX_WORDS = intArrayOf(10, 14, 18)
-        private val WAIT_MS = longArrayOf(1800L, 2600L, 3600L)
+        private val MIN_WORDS = intArrayOf(5, 7, 10)
+        private val MAX_WORDS = intArrayOf(10, 14, 20)
+        private val WAIT_MS = longArrayOf(1700L, 2600L, 3800L)
+
+        // Palabras donde conviene cortar la frase (se corta justo antes de ellas).
+        private val CONJ = setOf(
+            "and", "but", "so", "because", "that", "which", "when", "then", "or",
+            "while", "if", "where", "who", "as", "since", "although"
+        )
     }
 
+    private val lang = Config.lang(ctx)
+    private val online = Config.online(ctx)
     private val minWords = MIN_WORDS[Config.latency(ctx)]
     private val maxWords = MAX_WORDS[Config.latency(ctx)]
     private val waitMs = WAIT_MS[Config.latency(ctx)]
@@ -72,6 +80,10 @@ class Dubber(
 
     @Volatile
     private var ttsReady = false
+
+    // Desde cuándo no llega audio del teléfono (0 = está sonando).
+    @Volatile
+    private var silentSince = 0L
 
     @Volatile
     private var track: AudioTrack? = null
@@ -130,7 +142,7 @@ class Dubber(
             val e = engine
             if (status != TextToSpeech.SUCCESS || e == null) {
                 say("No pude iniciar la voz del teléfono.")
-            } else if (!Tts.configure(e)) {
+            } else if (!Tts.configure(e, ctx)) {
                 say("Falta la voz en español. En Ajustes > Texto a voz, descarga el idioma Español.")
             } else {
                 e.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -160,7 +172,7 @@ class Dubber(
         val id = "u" + seq.incrementAndGet()
         val f = File(tmpDir, "$id.wav")
         jobs[id] = Job(flushAt, f)
-        engine.setSpeechRate(1.1f)
+        engine.setSpeechRate(1.05f)
         val r = engine.synthesizeToFile(text, Bundle(), f, id)
         if (r != TextToSpeech.SUCCESS) jobs.remove(id)
     }
@@ -263,6 +275,9 @@ class Dubber(
                 val clip = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
                 val lag = SystemClock.elapsedRealtime() - clip.flushAt
                 if (lag > MAX_LAG_MS && queue.isNotEmpty()) continue
+                // Si ya no suena nada en el teléfono (saliste del video), no reproduce frases viejas.
+                val ss = silentSince
+                if (ss != 0L && SystemClock.elapsedRealtime() - ss > 2000L && lag > 4500L) continue
 
                 if (track == null || clip.rate != curRate || clip.channels != curCh) {
                     try {
@@ -307,9 +322,9 @@ class Dubber(
     // ---------------------------------------------------------------- captura y reconocimiento
 
     private fun captureLoop() {
-        val dir = VoskModel.dir(ctx)
+        val dir = VoskModel.dir(ctx, lang)
         if (dir == null) {
-            say("Falta la voz en inglés. Descárgala en la app.")
+            say("Falta la voz para entender ${Config.langName(ctx)}. Descárgala en la app.")
             running = false
             onEnded()
             return
@@ -318,10 +333,12 @@ class Dubber(
         var rec: Recognizer? = null
         var ar: AudioRecord? = null
         try {
-            try {
-                Engine.ensureModel("en")
-            } catch (e: Exception) {
-                say("No pude preparar el traductor de inglés. ¿Descargaste los idiomas?")
+            if (!online) {
+                try {
+                    Engine.ensureModel(lang)
+                } catch (e: Exception) {
+                    say("No pude preparar el traductor sin internet. Conéctate o enciende la traducción en línea.")
+                }
             }
             LibVosk.setLogLevel(LogLevel.WARNINGS)
             val m = Model(dir.absolutePath)
@@ -375,6 +392,23 @@ class Dubber(
                     i += 2
                 }
                 if (peak > 300) heard = true
+                if (peak < 150) {
+                    if (silentSince == 0L) silentSince = SystemClock.elapsedRealtime()
+                } else {
+                    silentSince = 0L
+                }
+                // Sube el volumen de lo que escucha el reconocedor si el video suena bajito.
+                if (peak in 200..9000) {
+                    val gain = minOf(4f, 14000f / peak)
+                    var k = 0
+                    while (k + 1 < n) {
+                        val v = ((buf[k + 1].toInt() shl 8) or (buf[k].toInt() and 0xFF)).toShort().toInt()
+                        val g = (v * gain).toInt().coerceIn(-32768, 32767)
+                        buf[k] = (g and 0xFF).toByte()
+                        buf[k + 1] = ((g shr 8) and 0xFF).toByte()
+                        k += 2
+                    }
+                }
                 if (!heard && !warned && SystemClock.elapsedRealtime() - t0 > 25000) {
                     warned = true
                     say("No recibo audio del teléfono. Puede que la app bloquee la captura o que no esté sonando nada.")
@@ -424,8 +458,21 @@ class Dubber(
         // Se deja la última palabra sin enviar porque el reconocedor aún puede cambiarla.
         val available = w.size - 1 - emitted
         if (available >= maxWords || (available >= minWords && now - lastEmit >= waitMs)) {
-            send(w.subList(emitted, emitted + available), false)
-            emitted += available
+            val seg = w.subList(emitted, emitted + available)
+            var cut = available
+            if (lang == "en" && available < maxWords) {
+                // Corta justo antes de una conjunción para no partir las ideas por la mitad.
+                var i = available - 1
+                while (i >= minWords) {
+                    if (seg[i].lowercase() in CONJ) {
+                        cut = i
+                        break
+                    }
+                    i--
+                }
+            }
+            send(seg.subList(0, cut), false)
+            emitted += cut
             lastEmit = now
         }
     }
@@ -443,15 +490,16 @@ class Dubber(
 
     private fun send(words: List<String>, endOfSentence: Boolean) {
         if (words.isEmpty() || !running) return
-        var t = words.joinToString(" ")
-        t = t.replaceFirstChar { it.uppercase() }
+        val cjk = lang == "zh" || lang == "ja"
+        var t = words.joinToString(if (cjk) "" else " ")
+        if (!cjk) t = t.replaceFirstChar { it.uppercase() }
         t += if (endOfSentence) "." else ","
         val text = t
         val flushAt = SystemClock.elapsedRealtime()
         try {
             translator.execute {
                 val es = try {
-                    Engine.translate(text, "en")
+                    Engine.translateAny(text, lang, online)
                 } catch (e: Exception) {
                     null
                 }

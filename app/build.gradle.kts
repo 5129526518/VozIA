@@ -5,7 +5,7 @@ plugins {
 
 // El número de versión lo pone GitHub en cada compilación (-Pvc=NUMERO).
 // La app compara este número con el de la última versión publicada para avisar de actualizaciones.
-val versionNumber = (project.findProperty("vc") as String?)?.toIntOrNull() ?: 3
+val versionNumber = (project.findProperty("vc") as String?)?.toIntOrNull() ?: 4
 val hasKey = file("release.p12").exists()
 
 android {
